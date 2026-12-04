@@ -63,8 +63,82 @@ local stub_globals = {
 
 local world -- per-scenario state
 
-local VALID_KEYS = { F = true, G = true, R = true, X = true, Q = true, E = true, T = true, J = true, K = true,
-    L = true, O = true, P = true }
+local VALID_KEYS = {}
+for _, name in ipairs({ "None", "F", "G", "R", "X", "Q", "E", "T", "J", "K", "L", "O", "P", "U", "Z", "H", "C", "B",
+    "V", "N", "M", "W", "S", "A", "D", "Space", "Tab", "LeftShift", "LeftControl", "LeftAlt", "D0", "D1", "D2", "D3",
+    "D4", "D5", "D6", "D7", "D8", "D9" }) do
+    VALID_KEYS[name] = true
+end
+
+-- The game's default keymap (GameSettings.cs:323-370, KeyMapping.DefaultsQwerty): a key name,
+-- "None" when unbound, or "mouse" for a mouse button (a KeyOrMouse with Key = Keys.None).
+local VANILLA_BINDINGS = {
+    Run = "LeftShift", ToggleRun = "None", Attack = "R", Crouch = "LeftControl", Grab = "G", Health = "H",
+    Ragdoll = "Space", Aim = "mouse", DropItem = "None", InfoTab = "Tab", Chat = "None", RadioChat = "None",
+    ActiveChat = "T", CrewOrders = "C", ChatBox = "B", Voice = "V", RadioVoice = "None", LocalVoice = "None",
+    ToggleChatMode = "R", Command = "mouse", ContextualCommand = "LeftShift", PreviousFireMode = "N",
+    NextFireMode = "M", TakeHalfFromInventorySlot = "LeftShift", TakeOneFromInventorySlot = "LeftControl",
+    Up = "W", Down = "S", Left = "A", Right = "D", ToggleInventory = "Q", SelectNextCharacter = "Z",
+    SelectPreviousCharacter = "X", Use = "E", Select = "mouse", Deselect = "mouse", Shoot = "mouse",
+    ShowInteractionLabels = "LeftAlt", ScrollUp = "mouse", ScrollDown = "mouse",
+}
+local VANILLA_INVENTORY = { "D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D0" }
+
+-- InputType values: one table per name, standing in for the game's InputType userdata, so a lookup
+-- by the plain name misses as it would in the game.
+local INPUT_TYPE_VALUES = {}
+local function input_type(name)
+    local value = INPUT_TYPE_VALUES[name]
+    if value == nil then
+        value = setmetatable({}, { __tostring = function() return name end })
+        INPUT_TYPE_VALUES[name] = value
+    end
+    return value
+end
+
+local function key_or_mouse(name)
+    if name == "mouse" then return { Key = Keys.None, MouseButton = "PrimaryMouse" } end
+    return { Key = Keys[name], MouseButton = "None" }
+end
+
+-- Game.Settings (the static GameSettings) as LuaCs hands it over: by default KeyMap.Bindings is a
+-- table copy keyed by InputType and InventoryKeyMap.Bindings a 1-based table copy. With
+-- opts.userdata_bindings both act as C# userdata instead: the dictionary indexer raises on a
+-- missing key, and the array has Length and a 0-based indexer. opts.bindings overrides entries by
+-- InputType name, opts.inventory replaces the slot keys, and opts.bindings_fail ("KeyMap",
+-- "InventoryKeyMap" or "Settings") makes that part raise when read. opts.foreign_input_keys keys the
+-- map with InputType stand-ins of another identity, so every lookup by InputType[name] misses.
+local function new_settings(opts)
+    if opts.bindings_fail == "Settings" then return nil end
+    local function input_key(name)
+        if opts.foreign_input_keys then return setmetatable({}, { __tostring = function() return name end }) end
+        return InputType[name]
+    end
+    local key_map = {}
+    for name, key in pairs(VANILLA_BINDINGS) do key_map[input_key(name)] = key_or_mouse(key) end
+    for name, key in pairs(opts.bindings or {}) do key_map[input_key(name)] = key_or_mouse(key) end
+    local slots = {}
+    for index, key in ipairs(opts.inventory or VANILLA_INVENTORY) do slots[index] = key_or_mouse(key) end
+    if opts.userdata_bindings then
+        local dictionary, array = key_map, slots
+        key_map = setmetatable({}, { __index = function(_, input)
+            local value = dictionary[input]
+            if value == nil then error("KeyNotFoundException: " .. tostring(input)) end
+            return value
+        end })
+        slots = setmetatable({ Length = #array }, { __index = function(_, index) return array[index + 1] end })
+    end
+    local config = { KeyMap = { Bindings = key_map }, InventoryKeyMap = { Bindings = slots } }
+    if opts.bindings_fail then
+        local part = opts.bindings_fail
+        local real = config
+        config = setmetatable({}, { __index = function(_, field)
+            if field == part then error("cannot read " .. part) end
+            return real[field]
+        end })
+    end
+    return { CurrentConfig = config }
+end
 
 local function new_switch(name, selected)
     local switch = { name = name, Selected = selected or false, Enabled = true, UserData = name .. "-data",
@@ -209,6 +283,7 @@ local function install_stubs(opts)
     GUI = new_gui_stub()
     Keys = setmetatable({}, {
         __index = function(_, name)
+            if name == "None" and world.keys_none_raises then error("Keys.None is not available") end
             if VALID_KEYS[name] then return "key:" .. name end
             error("no such key: " .. tostring(name))
         end,
@@ -217,7 +292,10 @@ local function install_stubs(opts)
         KeyHit = function(key) return world.hit[key] == true end,
         KeyDown = function(key) return world.down[key] == true end,
     }
-    InputType = { Run = "Run" }
+    InputType = setmetatable({}, { __index = function(_, name) return input_type(name) end })
+    Game.Settings = new_settings(opts)
+    -- opts.keys_none_raises: reading Keys.None raises from here on (to reach the clash check's guards).
+    world.keys_none_raises = opts.keys_none_raises
     Vector2 = function(x, y) return { X = x, Y = y } end
     Descriptors = {
         ["Barotrauma.Items.Components.Sonar"] = { type_name = "Sonar" },
@@ -561,7 +639,7 @@ world.down = { ["key:L"] = true }
 think()
 eq("L rotates once", #sonar.pings, 1)
 check("L rotates by +2 degrees", math.abs(sonar.pings[1].Y - math.sin(math.rad(2))) < 1e-9)
-world.down = { ["key:J"] = true, Run = true }
+world.down = { ["key:J"] = true, [InputType.Run] = true }
 sonar.pingDirection = { X = 1, Y = 0 }
 think()
 check("Shift+J rotates by -4 degrees", math.abs(sonar.pings[2].Y - math.sin(math.rad(-4))) < 1e-9)
@@ -910,6 +988,175 @@ press("F")
 CNTH = {}
 press("F")
 eq("original loaded after the first press: not checked again", count_prints("is also running"), 0)
+
+-- Key clash check: warn once about a hotkey that shares a key with a game binding or a hotkey -------------
+
+local CLASH = "so both happen"
+local PAIR = "is set for both"
+local function count_clashes() return count_prints(CLASH) + count_prints(PAIR) end
+local function config_file(json_text) return { [CONFIG_PATH] = json_text } end
+
+-- Vanilla bindings and the default keys: nothing clashes.
+load_mod()
+eq("vanilla bindings, default keys: no clash", count_clashes(), 0)
+eq("vanilla bindings: no read failure", count_prints("could not read your key bindings"), 0)
+
+-- The player's own bindings (config_player.xml): Attack = F and SelectNextCharacter = J clash with the
+-- default sonar mode and rotate-left keys; U, E, Q, R and G do not.
+local PLAYER_BINDINGS = { SelectNextCharacter = "J", SelectPreviousCharacter = "U", Attack = "F", Use = "E",
+    ToggleInventory = "Q", ToggleChatMode = "R", Grab = "G" }
+load_mod({ bindings = PLAYER_BINDINGS })
+eq("player bindings: two clashes", count_clashes(), 2)
+eq("player bindings: J line", count_prints("[SonarHotkeys] J (rotate ping left) is also your Select next character "
+    .. "key, so both happen. Change one in Settings > Controls or in the sonarhotkeys window."), 1)
+eq("player bindings: F line", count_prints("[SonarHotkeys] F (sonar mode) is also your Attack key, so both happen."), 1)
+-- Warn only: the clashing hotkeys still work.
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+press("F")
+eq("player bindings: F still presses the sonar mode switch once", sonar.SonarModeSwitch.clicks, 1)
+world.down = { ["key:J"] = true }
+think()
+world.down = {}
+eq("player bindings: J still rotates", #sonar.pings, 1)
+eq("player bindings: presses log no clash", count_clashes(), 2)
+
+-- An inventory slot key: slot 3 (the third binding) on K.
+load_mod({ inventory = { "D1", "D2", "K", "D4", "D5", "D6", "D7", "D8", "D9", "D0" } })
+eq("inventory slot: one clash", count_clashes(), 1)
+eq("inventory slot: named by slot number",
+    count_prints("K (directional ping) is also your inventory slot 3 key, so both happen."), 1)
+
+-- The same bindings as C# userdata (dictionary indexer, 0-based array with Length).
+load_mod({ userdata_bindings = true, bindings = PLAYER_BINDINGS,
+    inventory = { "D1", "D2", "K", "D4", "D5", "D6", "D7", "D8", "D9", "D0" } })
+eq("userdata bindings: three clashes", count_clashes(), 3)
+eq("userdata bindings: J line", count_prints("J (rotate ping left) is also your Select next character key"), 1)
+eq("userdata bindings: slot 3 from index 2", count_prints("K (directional ping) is also your inventory slot 3 key"), 1)
+eq("userdata bindings: no read failure", count_prints("could not read your key bindings"), 0)
+
+-- Two hotkeys on one key.
+load_mod({ files = config_file('{"autoPilot":"K"}') })
+eq("hotkey pair: one line", count_clashes(), 1)
+eq("hotkey pair: text", count_prints("[SonarHotkeys] K is set for both directional ping and autopilot"), 1)
+
+-- Once per session: a re-check after Save Config logs only new clashes.
+load_mod({ bindings = PLAYER_BINDINGS })
+SonarHotkeys.ToggleGUI()
+captured(world.widgets["Save Config"].OnClicked)
+eq("re-check, nothing changed: no new line", count_clashes(), 2)
+local scanner_box = world.widgets["TextBox 3"] -- toggleMineralScanner
+scanner_box.Text = "U"
+scanner_box.OnEnterPressed()
+captured(world.widgets["Save Config"].OnClicked)
+eq("re-check, new clash: one new line", count_clashes(), 3)
+eq("re-check, new clash: the U line",
+    count_prints("U (mineral scanner) is also your Select previous character key, so both happen."), 1)
+eq("re-check: the J line still once", count_prints("J (rotate ping left) is also"), 1)
+world.fail_writes[CONFIG_PATH] = true
+SonarHotkeys.Config.autoPilot = "E"
+captured(world.widgets["Save Config"].OnClicked)
+eq("failed save: no re-check", count_prints("E (autopilot)"), 0)
+world.fail_writes[CONFIG_PATH] = nil
+SonarHotkeys.ToggleGUI()
+
+-- Hotkeys off: no check at load or after Save Config.
+load_mod({ bindings = PLAYER_BINDINGS, files = config_file('{"toggleHotkeys":false,"autoPilot":"K"}') })
+eq("hotkeys off: nothing logged at load", count_clashes(), 0)
+SonarHotkeys.ToggleGUI()
+captured(world.widgets["Save Config"].OnClicked)
+eq("hotkeys off: nothing logged after Save Config", count_clashes(), 0)
+SonarHotkeys.ToggleGUI()
+
+-- Mouse buttons and unbound actions hold Keys.None: never a clash, even with a hotkey set to None.
+load_mod({ files = config_file('{"toggleSonar":"None","sonarDirection":"None"}') })
+eq("Keys.None hotkeys: no clash with mouse or unbound actions, nor with each other", count_clashes(), 0)
+
+-- An invalid key name is ignored, as by is_key: two hotkeys with the same invalid name do not clash.
+load_mod({ files = config_file('{"toggleSonar":"NotAKey","autoPilot":"NotAKey"}') })
+eq("invalid key names: no clash", count_clashes(), 0)
+
+-- Every InputType lookup misses (the dictionary keys are of another identity): logged as a failed read,
+-- not passed over as "no clash".
+load_mod({ foreign_input_keys = true, bindings = PLAYER_BINDINGS })
+eq("no InputType found: one line", count_prints("[SonarHotkeys] could not read your key bindings: "), 1)
+eq("no InputType found: the reason", count_prints("no game key binding found"), 1)
+eq("no InputType found: no game clash reported", count_prints("is also your"), 0)
+
+-- Slot 1 through the C# array (Length, 0-based): index 0 is slot 1.
+load_mod({ userdata_bindings = true, inventory = { "K", "D2", "D3", "D4", "D5", "D6", "D7", "D8", "D9", "D0" } })
+eq("userdata slot 1: one clash", count_clashes(), 1)
+eq("userdata slot 1: named slot 1", count_prints("K (directional ping) is also your inventory slot 1 key"), 1)
+
+-- One hotkey on a key with three game actions (LeftShift: Run, ContextualCommand,
+-- TakeHalfFromInventorySlot): one line per action.
+load_mod({ files = config_file('{"autoPilot":"LeftShift"}') })
+eq("one hotkey, three game actions: three lines", count_prints("LeftShift (autopilot) is also your"), 3)
+eq("one hotkey, three game actions: Run", count_prints("is also your Run key"), 1)
+eq("one hotkey, three game actions: Contextual command", count_prints("is also your Contextual command key"), 1)
+eq("one hotkey, three game actions: Take half", count_prints("is also your Take half from inventory slot key"), 1)
+
+-- Two hotkeys on one game key (T: Active chat): one line per hotkey, and the pair line.
+load_mod({ files = config_file('{"toggleSonar":"T","autoPilot":"T"}') })
+eq("two hotkeys on a game key: one line each", count_prints("is also your Active chat key"), 2)
+eq("two hotkeys on a game key: sonar mode", count_prints("T (sonar mode) is also your Active chat key"), 1)
+eq("two hotkeys on a game key: autopilot", count_prints("T (autopilot) is also your Active chat key"), 1)
+eq("two hotkeys on a game key: the pair line", count_prints("T is set for both sonar mode and autopilot"), 1)
+
+-- Three hotkeys on one key: one line per pair; a re-check after Save Config adds nothing.
+load_mod({ files = config_file('{"sonarDirection":"K","autoPilot":"K","sonarDirLeft":"K"}') })
+eq("three hotkeys on K: three pair lines", count_prints(PAIR), 3)
+eq("three hotkeys on K: directional ping and autopilot",
+    count_prints("K is set for both directional ping and autopilot"), 1)
+eq("three hotkeys on K: directional ping and rotate ping left",
+    count_prints("K is set for both directional ping and rotate ping left"), 1)
+eq("three hotkeys on K: autopilot and rotate ping left",
+    count_prints("K is set for both autopilot and rotate ping left"), 1)
+SonarHotkeys.ToggleGUI()
+captured(world.widgets["Save Config"].OnClicked)
+eq("hotkey pairs re-checked after Save Config: no new line", count_prints(PAIR), 3)
+SonarHotkeys.ToggleGUI()
+
+-- The check itself raises outside the guarded reads: logged, and neither the load nor Save Config stops.
+local think_check_fails = load_mod({ keys_none_raises = true, files = config_file('{"autoPilot":"K"}') })
+check("check raises: think hook registered", think_check_fails ~= nil)
+eq("check raises at load: logged", count_prints("[SonarHotkeys] the key clash check failed: "), 1)
+eq("check raises at load: settings command still added", table.concat(world.commands, ","), "sonarhotkeys")
+eq("check raises at load: still loaded", count_prints("loaded (v1.1.0)"), 1)
+SonarHotkeys.ToggleGUI()
+local save_btn = world.widgets["Save Config"]
+ok, err = captured(save_btn.OnClicked)
+check("check raises after Save Config: no error", ok, tostring(err))
+eq("check raises after Save Config: saved", save_btn.Text, "Saved")
+eq("check raises after Save Config: logged", count_prints("the key clash check failed: "), 2)
+SonarHotkeys.ToggleGUI()
+
+-- An unreadable source: one line, the other source still checked, the hotkeys still work.
+local think_unreadable = load_mod({ bindings_fail = "KeyMap",
+    inventory = { "D1", "D2", "K", "D4", "D5", "D6", "D7", "D8", "D9", "D0" } })
+check("unreadable key map: think hook registered", think_unreadable ~= nil)
+eq("unreadable key map: one line", count_prints("[SonarHotkeys] could not read your key bindings: "), 1)
+eq("unreadable key map: the reason kept", count_prints("cannot read KeyMap"), 1)
+eq("unreadable key map: inventory still checked", count_prints("inventory slot 3 key"), 1)
+SonarHotkeys.ToggleGUI()
+captured(world.widgets["Save Config"].OnClicked)
+eq("unreadable key map: logged once per session", count_prints("could not read your key bindings"), 1)
+SonarHotkeys.ToggleGUI()
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+press("K")
+eq("unreadable key map: K still works", sonar.directionalModeSwitch.clicks, 1)
+
+load_mod({ bindings_fail = "InventoryKeyMap", bindings = PLAYER_BINDINGS })
+eq("unreadable inventory: one line", count_prints("could not read your key bindings: "), 1)
+eq("unreadable inventory: game bindings still checked", count_clashes(), 2)
+
+local think_no_settings = load_mod({ bindings_fail = "Settings" })
+check("no Game.Settings: think hook registered", think_no_settings ~= nil)
+eq("no Game.Settings: one line", count_prints("could not read your key bindings: "), 1)
+eq("no Game.Settings: still loaded", count_prints("loaded (v1.1.0)"), 1)
 
 -- Server side: the script does nothing ------------------------------------------------------------------
 

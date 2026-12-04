@@ -65,6 +65,10 @@ SonarHotkeys.ShowGUI = function ()
         local ok, err = pcall(SonarHotkeys.SaveConfig)
         if ok then
             savebtn.Text = "Saved"
+            local check_ok, check_err = pcall(SonarHotkeys.CheckKeyClashes)
+            if not check_ok then
+                SonarHotkeys.Log("the key clash check failed: " .. tostring(check_err))
+            end
         else
             SonarHotkeys.Log("could not write " .. SonarHotkeys.ConfigPath() .. ": " .. tostring(err))
             savebtn.Text = "Save failed (see console)"
