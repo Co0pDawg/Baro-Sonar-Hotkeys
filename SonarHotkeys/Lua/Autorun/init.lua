@@ -346,6 +346,138 @@ local function is_key(key_name, method)
     return ok and result == true
 end
 
+-- Key clash check -------------------------------------------------------------------------------------
+
+-- The hotkeys in the order they are checked, with the names used in the clash warnings.
+local HOTKEYS = {
+    { key = "toggleSonar", label = "sonar mode" },
+    { key = "sonarDirection", label = "directional ping" },
+    { key = "toggleMineralScanner", label = "mineral scanner" },
+    { key = "autoPilot", label = "autopilot" },
+    { key = "sonarDirLeft", label = "rotate ping left" },
+    { key = "sonarDirRight", label = "rotate ping right" },
+}
+
+-- Every InputType (InputType.cs); a name another game version lacks is skipped.
+local INPUT_TYPES = {
+    "Select", "Use", "Aim", "Up", "Down", "Left", "Right", "Attack", "Run", "ToggleRun", "Crouch", "InfoTab",
+    "Chat", "RadioChat", "CrewOrders", "Ragdoll", "Health", "Grab", "DropItem", "SelectNextCharacter",
+    "SelectPreviousCharacter", "Voice", "RadioVoice", "LocalVoice", "Deselect", "Shoot", "Command",
+    "ContextualCommand", "ToggleInventory", "TakeOneFromInventorySlot", "TakeHalfFromInventorySlot",
+    "NextFireMode", "PreviousFireMode", "ActiveChat", "ToggleChatMode", "ChatBox", "ShowInteractionLabels",
+    "ScrollUp", "ScrollDown",
+}
+
+-- How the bindings reach Lua. Game.Settings is the static GameSettings (LuaGame.cs:143,279). The game
+-- types are registered (DefaultLuaRegistrar.cs:72-84) but ImmutableDictionary and ImmutableArray are
+-- not, so MoonSharp copies them into tables (ClrToScriptConversions.cs:134-144): KeyMap.Bindings is
+-- keyed by InputType userdata, InventoryKeyMap.Bindings is 1-based (TableConversions.cs:12-37). If
+-- another mod registers those types they stay userdata with the C# indexer instead (0-based array).
+-- Indexing with InputType[name] works for both: userdata keys compare by value and all hash alike
+-- (moonsharp DynValue.cs:719-723,771-787), and == on two Keys falls back to Equals
+-- (Processor_InstructionLoop.cs:1035-1074). A mouse binding has Key = Keys.None (PlayerInput.cs:49-53).
+
+local warned_clashes = {}
+
+-- Logs a clash (or a read failure) at most once per session.
+local function warn_once(id, message)
+    if warned_clashes[id] then return end
+    warned_clashes[id] = true
+    SonarHotkeys.Log(message)
+end
+
+-- "SelectNextCharacter" -> "Select next character".
+local function action_words(name)
+    local spaced = string.gsub(name, "(%l)(%u)", "%1 %2")
+    return string.sub(spaced, 1, 1) .. string.lower(string.sub(spaced, 2))
+end
+
+-- Adds a binding's keyboard key, if it has one, to `found` as { key, action }.
+local function add_binding(found, binding, action)
+    if binding == nil then return end
+    local key = binding.Key
+    if key == nil or key == Keys.None then return end
+    found[#found + 1] = { key = key, action = action }
+end
+
+local function read_key_map(found, settings)
+    local bindings = settings.CurrentConfig.KeyMap.Bindings
+    local resolved = 0
+    for _, name in ipairs(INPUT_TYPES) do
+        local ok, binding = pcall(function() return bindings[InputType[name]] end)
+        if ok and binding ~= nil then
+            resolved = resolved + 1
+            add_binding(found, binding, "your " .. action_words(name) .. " key")
+        end
+    end
+    -- The game fills in every InputType (GameSettings.cs KeyMapping), so none found means a bad read.
+    if resolved == 0 then error("no game key binding found") end
+end
+
+local function read_inventory_map(found, settings)
+    local bindings = settings.CurrentConfig.InventoryKeyMap.Bindings
+    -- The table copy has no Length and is 1-based; the userdata has Length and a 0-based indexer.
+    local length = bindings.Length
+    if length == nil then
+        for index, binding in ipairs(bindings) do
+            add_binding(found, binding, "your inventory slot " .. index .. " key")
+        end
+    else
+        for index = 0, length - 1 do
+            add_binding(found, bindings[index], "your inventory slot " .. (index + 1) .. " key")
+        end
+    end
+end
+
+-- The player's keyboard bindings as { key, action }. Each source is read on its own, so a failure
+-- in one leaves the other checked; the first failure is logged, once per session.
+local function read_game_bindings()
+    local found = {}
+    for _, read in ipairs({ read_key_map, read_inventory_map }) do
+        local ok, err = pcall(function() read(found, Game.Settings) end)
+        if not ok then
+            warn_once("read failure", "could not read your key bindings: " .. tostring(err))
+        end
+    end
+    return found
+end
+
+-- Warns about each hotkey whose key is also a game binding or another hotkey. Warn only: the
+-- hotkeys keep working. Runs after the config loads and after Save Config, never per frame.
+function SonarHotkeys.CheckKeyClashes()
+    local config = SonarHotkeys.Config
+    if not config.toggleHotkeys then return end
+
+    local hotkeys = {}
+    for _, hotkey in ipairs(HOTKEYS) do
+        local name = config[hotkey.key]
+        local ok, key = pcall(function() return Keys[name] end)
+        if ok and key ~= nil then -- an invalid name is ignored, as is_key does
+            hotkeys[#hotkeys + 1] = { name = name, key = key, label = hotkey.label, id = hotkey.key }
+        end
+    end
+
+    for _, binding in ipairs(read_game_bindings()) do
+        for _, hotkey in ipairs(hotkeys) do
+            if hotkey.key == binding.key then
+                warn_once(hotkey.id .. "|" .. tostring(hotkey.key) .. "|" .. binding.action,
+                    hotkey.name .. " (" .. hotkey.label .. ") is also " .. binding.action .. ", so both happen. "
+                    .. "Change one in Settings > Controls or in the sonarhotkeys window.")
+            end
+        end
+    end
+
+    for i = 1, #hotkeys do
+        for j = i + 1, #hotkeys do
+            local a, b = hotkeys[i], hotkeys[j]
+            if a.key == b.key and a.key ~= Keys.None then
+                warn_once(a.id .. "|" .. tostring(a.key) .. "|" .. b.id, a.name .. " is set for both " .. a.label
+                    .. " and " .. b.label .. ", so one press does both. Change one in the sonarhotkeys window.")
+            end
+        end
+    end
+end
+
 -- Hotkeys -------------------------------------------------------------------------------------------
 
 local function on_think()
@@ -387,7 +519,13 @@ end
 
 Hook.Add("think", "SonarHotkeys.think", on_think)
 
-SonarHotkeys.Log("[Client] loaded (v1.0.0)")
+-- A failed check is logged and never stops the script (the settings window still loads below).
+local check_ok, check_err = pcall(SonarHotkeys.CheckKeyClashes)
+if not check_ok then
+    SonarHotkeys.Log("the key clash check failed: " .. tostring(check_err))
+end
+
+SonarHotkeys.Log("[Client] loaded (v1.1.0)")
 
 -- Config GUI (console command `sonarhotkeys`)
 dofile(SonarHotkeys.Path .. "/Lua/configGui.lua")

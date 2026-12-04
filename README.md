@@ -33,6 +33,8 @@ Open the console (F3) and type `sonarhotkeys`. A window opens:
 - **Enable Hotkeys?** turns all of them off or on.
 - Press **Save Config** to keep the changes for later sessions. The button then says **Saved**, or **Save failed (see console)** with the reason in the console; your changes still apply for this session.
 
+**Key clash warning.** When the mod loads, and after each **Save Config**, it compares the hotkeys with your own controls (Settings → Controls, inventory slot keys included) and with each other. Each clash is written once per session to the console (F3), e.g. `J (rotate ping left) is also your Select next character key, so both happen.` The hotkey still works; both actions happen on that key until you change one. Nothing is checked while **Enable Hotkeys?** is off.
+
 Settings live in `SonarHotkeys.json` in your Barotrauma save folder (the folder set as the save path in the game settings; by default `%LocalAppData%\Daedalic Entertainment GmbH\Barotrauma` on Windows). On the first run, if the original mod's settings exist in its Workshop folder (`WorkshopMods/Installed/2851646527/config.json`), your keys are copied from there once. If that file can't be read, the console says why and the import is tried again next time (unless you press **Save Config** in the meantime, which writes your current keys). Each save keeps the previous settings as `SonarHotkeys.json.bak`.
 
 ## Requirements
