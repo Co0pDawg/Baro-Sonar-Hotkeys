@@ -60,8 +60,15 @@ SonarHotkeys.ShowGUI = function ()
     GUI.TextBlock(GUI.RectTransform(Vector2(1, 0.1), config.Content.RectTransform), "Use proper capitals for the hotkeys and press Enter", nil, nil, GUI.Alignment.Center)
 
     local savebtn = GUI.Button(GUI.RectTransform(Vector2(1, 0.2), config.Content.RectTransform), "Save Config", GUI.Alignment.Center, "GUIButtonSmall")
+    -- A failed save keeps the edits in memory for this session.
     savebtn.OnClicked = function ()
-        SonarHotkeys.SaveConfig()
+        local ok, err = pcall(SonarHotkeys.SaveConfig)
+        if ok then
+            savebtn.Text = "Saved"
+        else
+            SonarHotkeys.Log("could not write " .. SonarHotkeys.ConfigPath() .. ": " .. tostring(err))
+            savebtn.Text = "Save failed (see console)"
+        end
     end
 
     local toggleHotkeys = GUI.TickBox(GUI.RectTransform(Vector2(1, 0.2), config.Content.RectTransform), "Enable Hotkeys?")

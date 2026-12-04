@@ -11,15 +11,19 @@ It's a fork of [Captain Navigation Terminal Hotkeys](https://steamcommunity.com/
 
 ## Default keys
 
-You use them while operating a sonar terminal (not while typing in chat or a text box).
+You use them while operating a sonar terminal (not while typing in chat or a text box). None of them is bound to anything in the game's default QWERTY controls, so a press does nothing else. (The game maps its defaults by physical key, so this also holds on QWERTZ and AZERTY, but not on Dvorak or Colemak; rebind there if a key clashes.) Keys imported from the original mod keep its letters (G, R, X, Q, E), which do clash with game keys: change them with `sonarhotkeys`.
 
 | Key | Action |
 |---|---|
 | F | Active / passive sonar |
-| G | Directional ping on / off |
-| Q / E | Rotate the directional ping left / right. Hold **Shift** to rotate faster. |
-| X | Autopilot on / off (navigation terminals only) |
-| R | Mineral scanner on / off (only on sonars that have one) |
+| K | Directional ping on / off |
+| J / L | Rotate the directional ping left / right. Hold the game's **Run** key (Left Shift by default) to rotate faster. |
+| P | Autopilot on / off (navigation terminals only) |
+| O | Mineral (ore) scanner on / off (only on sonars that have one) |
+
+The autopilot key follows the autopilot switch: while the game has disabled the steering controls, it does nothing, as a mouse click would.
+
+If you already have a `SonarHotkeys.json` from an earlier version, your saved keys are kept; only new installs get these defaults.
 
 ## Changing the keys
 
@@ -27,9 +31,9 @@ Open the console (F3) and type `sonarhotkeys`. A window opens:
 
 - Type a key name in a box and press **Enter**. Use the XNA key names with proper capitals, e.g. `F`, `LeftShift`, `NumPad5`, `OemTilde`. A wrong name does nothing (the key just won't work).
 - **Enable Hotkeys?** turns all of them off or on.
-- Press **Save Config** to keep the changes for later sessions.
+- Press **Save Config** to keep the changes for later sessions. The button then says **Saved**, or **Save failed (see console)** with the reason in the console; your changes still apply for this session.
 
-Settings live in `SonarHotkeys.json` in your Barotrauma save folder (the folder set as the save path in the game settings; by default `%LocalAppData%\Daedalic Entertainment GmbH\Barotrauma` on Windows). On the first run, if the original mod's settings exist in its Workshop folder (`WorkshopMods/Installed/2851646527/config.json`), your keys are copied from there once.
+Settings live in `SonarHotkeys.json` in your Barotrauma save folder (the folder set as the save path in the game settings; by default `%LocalAppData%\Daedalic Entertainment GmbH\Barotrauma` on Windows). On the first run, if the original mod's settings exist in its Workshop folder (`WorkshopMods/Installed/2851646527/config.json`), your keys are copied from there once. If that file can't be read, the console says why and the import is tried again next time (unless you press **Save Config** in the meantime, which writes your current keys). Each save keeps the previous settings as `SonarHotkeys.json.bak`.
 
 ## Requirements
 
@@ -50,7 +54,7 @@ Settings live in `SonarHotkeys.json` in your Barotrauma save folder (the folder 
 - Lint: `luacheck SonarHotkeys/Lua tests/run_tests.lua` (config in `.luacheckrc`).
 - Coding standards: [STANDARDS.md](STANDARDS.md). Target Lua 5.2 semantics (MoonSharp).
 - In-game test script: [TESTING.md](TESTING.md).
-- The unmodified original is on the `upstream` branch.
+- The original mod: [Captain Navigation Terminal Hotkeys v0.5 on the Steam Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=2851646527).
 
 ## Credits and licence
 

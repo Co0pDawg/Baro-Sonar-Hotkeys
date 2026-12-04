@@ -9,7 +9,7 @@ max_line_length = 180
 -- read only to warn when both mods run together.
 local luacs_globals = {
     "Hook", "Game", "CLIENT", "LuaUserData", "Descriptors", "Character", "GUI", "PlayerInput", "Keys",
-    "InputType", "Vector2", "Point", "File", "json", "SoundPlayer", "ContentPackage", "CNTH",
+    "InputType", "Vector2", "File", "json", "SoundPlayer", "ContentPackage", "CNTH",
 }
 
 -- SonarHotkeys is the mod's one global table (STANDARDS.md: one global named after the mod).

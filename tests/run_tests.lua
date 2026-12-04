@@ -63,7 +63,8 @@ local stub_globals = {
 
 local world -- per-scenario state
 
-local VALID_KEYS = { F = true, G = true, R = true, X = true, Q = true, E = true, T = true }
+local VALID_KEYS = { F = true, G = true, R = true, X = true, Q = true, E = true, T = true, J = true, K = true,
+    L = true, O = true, P = true }
 
 local function new_switch(name, selected)
     local switch = { name = name, Selected = selected or false, Enabled = true, UserData = name .. "-data",
@@ -88,6 +89,7 @@ local PRIVATE = {
 
 -- Wraps a component so that, while the mod's hook runs, reading or writing a non-public member
 -- that the mod did not unlock raises, as LuaCs does ("cannot access field").
+-- A member listed in world.write_fails ("Sonar.correctionTimer") can be read but its write raises.
 local function guard(type_name, state)
     local function check_access(key)
         local suffix = PRIVATE[type_name][key]
@@ -97,7 +99,13 @@ local function guard(type_name, state)
     end
     return setmetatable({}, {
         __index = function(_, key) check_access(key); return state[key] end,
-        __newindex = function(_, key, value) check_access(key); state[key] = value end,
+        __newindex = function(_, key, value)
+            check_access(key)
+            if world.enforce and world.write_fails[type_name .. "." .. key] then
+                error("cannot convert value for " .. key, 2)
+            end
+            state[key] = value
+        end,
     })
 end
 
@@ -132,6 +140,35 @@ local function new_item(components)
     return { GetComponentString = function(name) return components[name] end }
 end
 
+-- GUI constructors that record each widget (by its text, or "TextBox n" in creation order), so the
+-- tests can call the settings window's handlers.
+local function new_gui_stub()
+    local function widget(kind, text)
+        local w = { kind = kind, Text = text, RectTransform = {}, Content = { RectTransform = {} } }
+        w.GetAllChildren = function() return function() return nil end end
+        if kind == "TextBox" then
+            world.textbox_count = (world.textbox_count or 0) + 1
+            world.widgets["TextBox " .. world.textbox_count] = w
+        elseif text ~= nil then
+            world.widgets[text] = w
+        end
+        return w
+    end
+    return {
+        GUI = { KeyboardDispatcher = { Subscriber = nil } },
+        RectTransform = function() return {} end,
+        Frame = function() return widget("Frame") end,
+        ListBox = function() return widget("ListBox") end,
+        Button = function(_, text) return widget("Button", text) end,
+        TextBlock = function(_, text) return widget("TextBlock", text) end,
+        TickBox = function(_, text) return widget("TickBox", text) end,
+        TextBox = function() return widget("TextBox") end,
+        Screen = { Selected = { Frame = { RectTransform = {} } } },
+        Anchor = {},
+        Alignment = {},
+    }
+end
+
 local function install_stubs(opts)
     opts = opts or {}
     world = {
@@ -144,6 +181,9 @@ local function install_stubs(opts)
         hit = {},
         down = {},
         accessible = {},
+        write_fails = {},
+        fail_writes = {},
+        widgets = {},
     }
     CLIENT = opts.client ~= false
     Game = {
@@ -153,9 +193,12 @@ local function install_stubs(opts)
     }
     File = {
         Exists = function(path) return world.files[path] ~= nil end,
-        Read = function(path) return world.files[path] end,
+        Read = function(path)
+            if opts.read_fails and opts.read_fails[path] then error("sharing violation: " .. path) end
+            return world.files[path]
+        end,
         Write = function(path, text)
-            if opts.write_fails then error("access denied: " .. path) end
+            if opts.write_fails or world.fail_writes[path] then error("access denied: " .. path) end
             world.writes[#world.writes + 1] = path
             world.files[path] = text
         end,
@@ -163,7 +206,7 @@ local function install_stubs(opts)
     json = { serialize = serialize, parse = parse }
     Hook = { Add = function(event, id, fn) world.hooks[event .. "/" .. id] = fn end }
     Character = { Controlled = nil, DisableControls = false }
-    GUI = { GUI = { KeyboardDispatcher = { Subscriber = nil } } }
+    GUI = new_gui_stub()
     Keys = setmetatable({}, {
         __index = function(_, name)
             if VALID_KEYS[name] then return "key:" .. name end
@@ -186,10 +229,19 @@ local function install_stubs(opts)
             if unlock_fails[d.type_name .. "." .. name] then error("Cannot find field " .. name) end
             world.accessible[d.type_name .. "." .. name] = true
         end,
-        MakeMethodAccessible = function(d, name) world.accessible[d.type_name .. "." .. name .. "()"] = true end,
+        MakeMethodAccessible = function(d, name)
+            if unlock_fails[d.type_name .. "." .. name] then error("Cannot find method " .. name) end
+            world.accessible[d.type_name .. "." .. name .. "()"] = true
+        end,
     }
     SoundPlayer = { PlayUISound = function(sound) world.sounds[#world.sounds + 1] = sound end }
-    ContentPackage = { WorkshopModsDir = opts.workshop_dir or WORKSHOP_DIR }
+    if opts.workshop_dir_raises then
+        ContentPackage = setmetatable({}, { __index = function() error("WorkshopModsDir is not ready") end })
+    elseif opts.workshop_dir_nil then
+        ContentPackage = {}
+    else
+        ContentPackage = { WorkshopModsDir = opts.workshop_dir or WORKSHOP_DIR }
+    end
     CNTH = opts.cnth
 end
 
@@ -211,6 +263,14 @@ local function think()
     world.enforce = false
     print = real_print
     if not ok then error(err, 0) end
+end
+
+-- Calls fn with the mod's log lines captured, as think() does; returns pcall's results.
+local function captured(fn)
+    print = function(line) world.printed[#world.printed + 1] = line end
+    local ok, err = pcall(fn)
+    print = real_print
+    return ok, err
 end
 
 local function sit_at(item)
@@ -254,6 +314,51 @@ for _, field in ipairs({ "Sonar.directionalModeSwitch", "Sonar.mineralScannerSwi
     check("made accessible: " .. field, world.accessible[field])
 end
 
+
+-- Default keys: none is a key the game binds by default ------------------------------------------------
+
+-- Keyboard keys in the game's default keymap, from Barotrauma's GameSettings.cs
+-- (KeyMapping.DefaultsQwerty, master; mouse buttons and Keys.None left out):
+local GAME_BOUND_KEYS = {
+    LeftShift = "Run, ContextualCommand, TakeHalfFromInventorySlot (GameSettings.cs:326,348,352)",
+    R = "Attack, ToggleChatMode (GameSettings.cs:328,346)",
+    LeftControl = "Crouch, TakeOneFromInventorySlot (GameSettings.cs:329,353)",
+    G = "Grab (GameSettings.cs:330)",
+    H = "Health (GameSettings.cs:331)",
+    Space = "Ragdoll (GameSettings.cs:332)",
+    Tab = "InfoTab (GameSettings.cs:336)",
+    T = "ActiveChat (GameSettings.cs:339)",
+    C = "CrewOrders (GameSettings.cs:340)",
+    B = "ChatBox (GameSettings.cs:341)",
+    V = "Voice (GameSettings.cs:343)",
+    N = "PreviousFireMode (GameSettings.cs:349)",
+    M = "NextFireMode (GameSettings.cs:350)",
+    W = "Up (GameSettings.cs:355)",
+    S = "Down (GameSettings.cs:356)",
+    A = "Left (GameSettings.cs:357)",
+    D = "Right (GameSettings.cs:358)",
+    Q = "ToggleInventory (GameSettings.cs:359)",
+    Z = "SelectNextCharacter (GameSettings.cs:361)",
+    X = "SelectPreviousCharacter (GameSettings.cs:362)",
+    E = "Use (GameSettings.cs:364)",
+    LeftAlt = "ShowInteractionLabels (GameSettings.cs:368)",
+}
+-- The inventory slot keys (InventoryKeyMapping.GetDefault, GameSettings.cs:500-509).
+for digit = 0, 9 do GAME_BOUND_KEYS["D" .. digit] = "inventory slot (GameSettings.cs:500-509)" end
+
+local defaults = dofile(mod_dir .. "/Lua/defaultConfig.lua")
+local seen = {}
+for key, value in pairs(defaults) do
+    if type(value) == "string" then
+        check("default " .. key .. " = " .. value .. " is not a game key", GAME_BOUND_KEYS[value] == nil,
+            "bound to " .. tostring(GAME_BOUND_KEYS[value]))
+        check("default " .. key .. " = " .. value .. " is used once", seen[value] == nil, "also " .. tostring(seen[value]))
+        seen[value] = key
+    end
+end
+eq("default keys", string.format("%s,%s,%s,%s,%s,%s", defaults.toggleSonar, defaults.sonarDirection,
+    defaults.toggleMineralScanner, defaults.autoPilot, defaults.sonarDirLeft, defaults.sonarDirRight), "F,K,O,P,J,L")
+
 -- AC4: config in the save folder ------------------------------------------------------------------
 
 eq("first run writes one file", #world.writes, 1)
@@ -261,15 +366,35 @@ eq("config path is in the save folder", world.writes[1], CONFIG_PATH)
 check("config path starts with Game.SaveFolder", string.find(SonarHotkeys.ConfigPath(), SAVE_FOLDER, 1, true) == 1)
 local written = parse(world.files[CONFIG_PATH])
 eq("defaults written: toggleSonar", written.toggleSonar, "F")
-eq("defaults written: toggleMineralScanner", written.toggleMineralScanner, "R")
+eq("defaults written: toggleMineralScanner", written.toggleMineralScanner, "O")
 eq("defaults written: toggleHotkeys", written.toggleHotkeys, true)
+eq("first run: no backup", world.files[CONFIG_PATH .. ".bak"], nil)
 
+-- SaveConfig keeps the previous file as SonarHotkeys.json.bak, then writes.
+local previous = world.files[CONFIG_PATH]
 SonarHotkeys.Config.autoPilot = "T"
 SonarHotkeys.SaveConfig()
-eq("SaveConfig writes to the save folder", world.writes[2], CONFIG_PATH)
+eq("SaveConfig backs up first", world.writes[2], CONFIG_PATH .. ".bak")
+eq("backup holds the previous content", world.files[CONFIG_PATH .. ".bak"], previous)
+eq("SaveConfig writes to the save folder", world.writes[3], CONFIG_PATH)
+eq("SaveConfig writes the new value", parse(world.files[CONFIG_PATH]).autoPilot, "T")
 for _, path in ipairs(world.writes) do
     check("no write inside the mod folder: " .. path, string.find(path, mod_dir, 1, true) == nil)
+    check("every write is in the save folder: " .. path, string.find(path, SAVE_FOLDER, 1, true) == 1)
 end
+world.fail_writes[CONFIG_PATH .. ".bak"] = true
+local save_ok = captured(SonarHotkeys.SaveConfig)
+check("failed backup: the save still happens", save_ok)
+eq("failed backup: logged", count_prints("could not back up " .. CONFIG_PATH), 1)
+world.fail_writes[CONFIG_PATH .. ".bak"] = nil
+
+-- A corrupt current file is not copied over a good backup.
+local good_backup = world.files[CONFIG_PATH .. ".bak"]
+check("a backup exists before the corrupt-file save", good_backup ~= nil)
+world.files[CONFIG_PATH] = "not json"
+SonarHotkeys.SaveConfig()
+eq("corrupt current file: backup kept", world.files[CONFIG_PATH .. ".bak"], good_backup)
+eq("corrupt current file: config still written", parse(world.files[CONFIG_PATH]).autoPilot, "T")
 
 -- First-run write fails: the script still loads, with the defaults in memory.
 local think_no_write = load_mod({ write_fails = true })
@@ -277,18 +402,34 @@ check("failed first write: think hook still registered", think_no_write ~= nil)
 eq("failed first write: defaults in memory", SonarHotkeys.Config.toggleSonar, "F")
 eq("failed first write: one log line", count_prints("could not write " .. CONFIG_PATH), 1)
 
--- An existing file: kept, missing keys filled from defaults, not rewritten.
-load_mod({ files = { [CONFIG_PATH] = '{"toggleSonar":"T","toggleHotkeys":false}' } })
+-- An existing file: kept (old default keys too), missing keys filled from defaults, not rewritten.
+load_mod({ files = { [CONFIG_PATH] = '{"toggleSonar":"T","toggleHotkeys":false,"sonarDirLeft":"Q"}' } })
 eq("existing config: value kept", SonarHotkeys.Config.toggleSonar, "T")
 eq("existing config: false kept", SonarHotkeys.Config.toggleHotkeys, false)
-eq("existing config: missing key filled", SonarHotkeys.Config.toggleMineralScanner, "R")
+eq("existing config: a saved old default key kept", SonarHotkeys.Config.sonarDirLeft, "Q")
+eq("existing config: missing key filled", SonarHotkeys.Config.toggleMineralScanner, "O")
 eq("existing config: not rewritten on load", #world.writes, 0)
 
--- A broken file: defaults for the session, the file is left alone.
+-- A value of the wrong type gets the default, logged once naming the key.
+load_mod({ files = { [CONFIG_PATH] = '{"toggleHotkeys":"false","toggleSonar":true,"autoPilot":"T"}' } })
+eq("wrong type: string \"false\" replaced by the default", SonarHotkeys.Config.toggleHotkeys, true)
+eq("wrong type: boolean key replaced by the default", SonarHotkeys.Config.toggleSonar, "F")
+eq("wrong type: right type kept", SonarHotkeys.Config.autoPilot, "T")
+eq("wrong type: toggleHotkeys logged once", count_prints("toggleHotkeys in " .. CONFIG_PATH), 1)
+eq("wrong type: toggleSonar logged once", count_prints("toggleSonar in " .. CONFIG_PATH), 1)
+eq("wrong type: not rewritten on load", #world.writes, 0)
+
+-- A broken file: defaults for the session, the file is left alone, the cause is logged.
 load_mod({ files = { [CONFIG_PATH] = "not json" } })
 eq("broken config: defaults used", SonarHotkeys.Config.toggleSonar, "F")
 eq("broken config: file not overwritten", world.files[CONFIG_PATH], "not json")
 eq("broken config: one log line", count_prints("could not read"), 1)
+eq("broken config: parse cause logged", count_prints("could not read " .. CONFIG_PATH .. " (parse error: "), 1)
+load_mod({ files = { [CONFIG_PATH] = '{"toggleSonar":"T"}' }, read_fails = { [CONFIG_PATH] = true } })
+eq("unreadable config: defaults used", SonarHotkeys.Config.toggleSonar, "F")
+eq("unreadable config: read cause logged", count_prints("could not read " .. CONFIG_PATH .. " (read error: "), 1)
+eq("unreadable config: the error text kept", count_prints("sharing violation: " .. CONFIG_PATH), 1)
+eq("unreadable config: not rewritten", #world.writes, 0)
 
 -- One-time import from the original mod's config.
 local original = '{"autoPilot":"T","sonarDirection":"Q","toggleHotkeys":false,"unknownKey":"Z"}'
@@ -296,7 +437,7 @@ load_mod({ files = { [ORIGINAL_CONFIG] = original } })
 eq("import: autoPilot copied", SonarHotkeys.Config.autoPilot, "T")
 eq("import: sonarDirection copied", SonarHotkeys.Config.sonarDirection, "Q")
 eq("import: false copied", SonarHotkeys.Config.toggleHotkeys, false)
-eq("import: missing key gets default", SonarHotkeys.Config.toggleMineralScanner, "R")
+eq("import: missing key gets default", SonarHotkeys.Config.toggleMineralScanner, "O")
 eq("import: unknown key dropped", SonarHotkeys.Config.unknownKey, nil)
 eq("import: written once to the new path", table.concat(world.writes, ","), CONFIG_PATH)
 eq("import: original untouched", world.files[ORIGINAL_CONFIG], original)
@@ -311,8 +452,80 @@ load_mod({ files = { [ORIGINAL_CONFIG] = original }, workshop_dir = "C:/Workshop
 eq("import: WorkshopModsDir without Installed", SonarHotkeys.Config.autoPilot, "T")
 load_mod({ files = { [ORIGINAL_CONFIG] = original }, workshop_dir = "C:/WorkshopMods/Installed/" })
 eq("import: WorkshopModsDir with a trailing slash", SonarHotkeys.Config.autoPilot, "T")
+
+-- On import too, a wrong-typed value keeps the default, logged naming the key.
+load_mod({ files = { [ORIGINAL_CONFIG] = '{"autoPilot":"T","toggleHotkeys":"false"}' } })
+eq("import wrong type: default kept", SonarHotkeys.Config.toggleHotkeys, true)
+eq("import wrong type: right type copied", SonarHotkeys.Config.autoPilot, "T")
+eq("import wrong type: logged once", count_prints("toggleHotkeys in " .. ORIGINAL_CONFIG), 1)
+
+-- An original config that cannot be parsed or read is not consumed: defaults in memory, nothing
+-- written, the path and cause logged; the next load imports it.
 load_mod({ files = { [ORIGINAL_CONFIG] = "garbage" } })
-eq("import: unreadable original gives defaults", SonarHotkeys.Config.autoPilot, "X")
+eq("import: unparsable original gives defaults", SonarHotkeys.Config.autoPilot, "P")
+eq("import: unparsable original, nothing written", #world.writes, 0)
+eq("import: unparsable original, path and cause logged",
+    count_prints("could not read " .. ORIGINAL_CONFIG .. " (parse error: "), 1)
+eq("import: unparsable original, no import line", count_prints("imported the keys"), 0)
+local files_retry = world.files
+files_retry[ORIGINAL_CONFIG] = original
+load_mod({ files = files_retry })
+eq("import: retried at the next load", SonarHotkeys.Config.autoPilot, "T")
+eq("import: retried and written", table.concat(world.writes, ","), CONFIG_PATH)
+
+load_mod({ files = { [ORIGINAL_CONFIG] = original }, read_fails = { [ORIGINAL_CONFIG] = true } })
+eq("import: unreadable original gives defaults", SonarHotkeys.Config.autoPilot, "P")
+eq("import: unreadable original, nothing written", #world.writes, 0)
+eq("import: unreadable original, read cause logged",
+    count_prints("could not read " .. ORIGINAL_CONFIG .. " (read error: "), 1)
+
+-- WorkshopModsDir missing or raising: logged once, defaults written as on any first run.
+for _, case in ipairs({ { "nil", { workshop_dir_nil = true } }, { "raising", { workshop_dir_raises = true } } }) do
+    local hook = load_mod(case[2])
+    check("WorkshopModsDir " .. case[1] .. ": think hook registered", hook ~= nil)
+    eq("WorkshopModsDir " .. case[1] .. ": logged once", count_prints("WorkshopModsDir is not available"), 1)
+    eq("WorkshopModsDir " .. case[1] .. ": defaults written", table.concat(world.writes, ","), CONFIG_PATH)
+    eq("WorkshopModsDir " .. case[1] .. ": defaults in memory", SonarHotkeys.Config.autoPilot, "P")
+end
+check("WorkshopModsDir raising: cause logged", count_prints("WorkshopModsDir is not ready") == 1)
+
+-- Settings window (configGui.lua) ----------------------------------------------------------------------
+
+load_mod()
+SonarHotkeys.ToggleGUI()
+check("settings window opened", SonarHotkeys.GUIOpen == true and world.widgets["Save Config"] ~= nil)
+local tickbox = world.widgets["Enable Hotkeys?"]
+eq("tickbox starts from the config", tickbox.Selected, true)
+tickbox.State = 0
+tickbox.OnSelected()
+eq("tickbox unticked: hotkeys off", SonarHotkeys.Config.toggleHotkeys, false)
+tickbox.State = 3 -- ComponentState.Selected
+tickbox.OnSelected()
+eq("tickbox ticked: hotkeys on", SonarHotkeys.Config.toggleHotkeys, true)
+
+local key_order = { "toggleSonar", "sonarDirection", "toggleMineralScanner", "autoPilot", "sonarDirLeft", "sonarDirRight" }
+for index, config_key in ipairs(key_order) do
+    local box = world.widgets["TextBox " .. index]
+    eq("key box " .. config_key .. " shows the config", box.Text, SonarHotkeys.Config[config_key])
+    box.Text = "NumPad" .. index
+    box.OnEnterPressed()
+    eq("key box " .. config_key .. ": Enter stores the text", SonarHotkeys.Config[config_key], "NumPad" .. index)
+end
+
+local savebtn = world.widgets["Save Config"]
+captured(savebtn.OnClicked)
+eq("Save Config: button says Saved", savebtn.Text, "Saved")
+eq("Save Config: file has the edit", parse(world.files[CONFIG_PATH]).toggleSonar, "NumPad1")
+world.fail_writes[CONFIG_PATH] = true
+SonarHotkeys.Config.toggleSonar = "F"
+local ok, err = captured(savebtn.OnClicked)
+check("Save Config failure: no error", ok, tostring(err))
+eq("Save Config failure: button text", savebtn.Text, "Save failed (see console)")
+eq("Save Config failure: path logged", count_prints("could not write " .. CONFIG_PATH .. ": "), 1)
+eq("Save Config failure: cause logged", count_prints("access denied: " .. CONFIG_PATH), 1)
+eq("Save Config failure: edits kept in memory", SonarHotkeys.Config.toggleSonar, "F")
+SonarHotkeys.ToggleGUI()
+eq("settings window closed", SonarHotkeys.GUIOpen, false)
 
 -- AC1 and AC2: each hotkey presses the right switch, on a nav terminal ---------------------------------
 
@@ -330,26 +543,37 @@ press("F")
 eq("F presses only the sonar mode switch, once", clicks(), "1,0,0,0")
 eq("OnClicked gets the button's UserData", sonar.SonarModeSwitch.last_data, "sonarmode-data")
 eq("click sound played", world.sounds[1], "sonarmode-sound")
-press("G")
-eq("G presses only the directional switch", clicks(), "1,1,0,0")
-press("R")
-eq("R presses only the mineral scanner switch", clicks(), "1,1,1,0")
-press("X")
-eq("X presses only the steering switch", clicks(), "1,1,1,1")
+press("K")
+eq("K presses only the directional switch", clicks(), "1,1,0,0")
+press("O")
+eq("O presses only the mineral scanner switch", clicks(), "1,1,1,0")
+press("P")
+eq("P presses only the steering switch", clicks(), "1,1,1,1")
 eq("one sound per press", #world.sounds, 4)
 think()
 eq("no key, no press", clicks(), "1,1,1,1")
 eq("the handlers did the toggling", tostring(sonar.SonarModeSwitch.Selected), "true")
+for _, old_key in ipairs({ "G", "R", "X", "Q", "E" }) do press(old_key) end
+eq("the old default keys do nothing", clicks(), "1,1,1,1")
 
 -- Rotation keeps SetPingDirection, and Shift doubles the angle.
-world.down = { ["key:E"] = true }
+world.down = { ["key:L"] = true }
 think()
-eq("E rotates once", #sonar.pings, 1)
-check("E rotates by +2 degrees", math.abs(sonar.pings[1].Y - math.sin(math.rad(2))) < 1e-9)
-world.down = { ["key:Q"] = true, Run = true }
+eq("L rotates once", #sonar.pings, 1)
+check("L rotates by +2 degrees", math.abs(sonar.pings[1].Y - math.sin(math.rad(2))) < 1e-9)
+world.down = { ["key:J"] = true, Run = true }
 sonar.pingDirection = { X = 1, Y = 0 }
 think()
-check("Shift+Q rotates by -4 degrees", math.abs(sonar.pings[2].Y - math.sin(math.rad(-4))) < 1e-9)
+check("Shift+J rotates by -4 degrees", math.abs(sonar.pings[2].Y - math.sin(math.rad(-4))) < 1e-9)
+
+-- From a non-axis start (30 degrees): both components move and the vector stays unit length.
+world.down = { ["key:L"] = true }
+sonar.pingDirection = { X = math.cos(math.rad(30)), Y = math.sin(math.rad(30)) }
+think()
+local turned = sonar.pings[3]
+check("rotation from 30 degrees: X", math.abs(turned.X - math.cos(math.rad(32))) < 1e-9, tostring(turned.X))
+check("rotation from 30 degrees: Y", math.abs(turned.Y - math.sin(math.rad(32))) < 1e-9, tostring(turned.Y))
+check("rotation keeps unit length", math.abs(turned.X * turned.X + turned.Y * turned.Y - 1) < 1e-9)
 world.down = {}
 
 -- Sonar monitor: a Sonar without Steering.
@@ -358,10 +582,10 @@ sonar = new_sonar()
 steering = new_steering()
 sit_at(new_item({ Sonar = sonar }))
 press("F")
-press("G")
-press("R")
-press("X")
-eq("sonar monitor: sonar keys work, X does nothing", clicks(), "1,1,1,0")
+press("K")
+press("O")
+press("P")
+eq("sonar monitor: sonar keys work, P does nothing", clicks(), "1,1,1,0")
 
 -- No Sonar on the selected item: nothing happens.
 load_mod()
@@ -369,7 +593,7 @@ sonar = new_sonar()
 steering = new_steering()
 sit_at(new_item({ Steering = steering }))
 press("F")
-press("X")
+press("P")
 eq("item without Sonar: nothing", clicks(), "0,0,0,0")
 
 -- AC3: mineral scanner only when the sonar has one.
@@ -377,14 +601,14 @@ load_mod()
 sonar = new_sonar({ has_scanner = false })
 steering = new_steering()
 sit_at(new_item({ Sonar = sonar, Steering = steering }))
-press("R")
-eq("no scanner (switch nil): R does nothing", clicks(), "0,0,-1,0")
+press("O")
+eq("no scanner (switch nil): O does nothing", clicks(), "0,0,-1,0")
 sonar.mineralScannerSwitch = new_switch("scanner")
-press("R")
-eq("HasMineralScanner false: R does nothing even with a switch", clicks(), "0,0,0,0")
+press("O")
+eq("HasMineralScanner false: O does nothing even with a switch", clicks(), "0,0,0,0")
 sonar.HasMineralScanner = true
 sonar.mineralScannerSwitch = nil
-press("R")
+press("O")
 eq("HasMineralScanner true but switch nil: no error, nothing", sonar.UseMineralScanner, false)
 eq("no error printed", #world.printed, 1) -- the load line only
 
@@ -396,7 +620,7 @@ steering = new_steering()
 local nav = new_item({ Sonar = sonar, Steering = steering })
 sit_at(nav)
 local function press_all()
-    for _, key in ipairs({ "F", "G", "R", "X" }) do press(key) end
+    for _, key in ipairs({ "F", "K", "O", "P" }) do press(key) end
 end
 
 GUI.GUI.KeyboardDispatcher.Subscriber = {}
@@ -425,18 +649,19 @@ sit_at(nav)
 sonar.SonarModeSwitch.Enabled = false
 press("F")
 eq("disabled switch: not pressed", clicks(), "0,0,0,0")
+eq("disabled switch: no sound", #world.sounds, 0)
 sonar.SonarModeSwitch.Enabled = true
 
 SonarHotkeys.Config.toggleSonar = "NotAKey"
 SonarHotkeys.Config.sonarDirection = nil
-local ok, err = pcall(function()
-    world.hit = { ["key:F"] = true, ["key:G"] = true }
+ok, err = pcall(function()
+    world.hit = { ["key:F"] = true, ["key:K"] = true }
     think()
     world.hit = {}
 end)
 check("invalid key name: no error", ok, tostring(err))
 eq("invalid key name: nothing pressed", clicks(), "0,0,0,0")
-press("X")
+press("P")
 eq("invalid key name: other keys still work", clicks(), "0,0,0,1")
 
 -- AC1 fallback: the delegate cannot be called -----------------------------------------------------------
@@ -458,22 +683,115 @@ eq("fallback F: correctionTimer", sonar.correctionTimer, 1)
 eq("fallback logged once", count_prints("could not call the switch handler"), 1)
 press("F")
 eq("fallback F again: passive", sonar.CurrentMode, "Passive")
-eq("fallback still logged once", count_prints("could not call the switch handler"), 1)
+eq("fallback still logged once for the switch", count_prints("could not call the switch handler"), 1)
 
-press("G")
-eq("fallback G: directional on", sonar.useDirectionalPing, true)
-eq("fallback G: switch follows", sonar.directionalModeSwitch.Selected, true)
+sonar.unsentChanges = false
+sonar.correctionTimer = 0
+press("K")
+eq("fallback K: directional on", sonar.useDirectionalPing, true)
+eq("fallback K: switch follows", sonar.directionalModeSwitch.Selected, true)
+eq("fallback K: unsentChanges", sonar.unsentChanges, true)
+eq("fallback K: correctionTimer", sonar.correctionTimer, 1)
 
-press("R")
-eq("fallback R: scanner on", sonar.UseMineralScanner, true)
-eq("fallback R: switch follows", sonar.mineralScannerSwitch.Selected, true)
+sonar.unsentChanges = false
+sonar.correctionTimer = 0
+press("O")
+eq("fallback O: scanner on", sonar.UseMineralScanner, true)
+eq("fallback O: switch follows", sonar.mineralScannerSwitch.Selected, true)
+eq("fallback O: unsentChanges", sonar.unsentChanges, true)
+eq("fallback O: correctionTimer", sonar.correctionTimer, 1)
 
-press("X")
-eq("fallback X: autopilot on", steering.AutoPilot, true)
-eq("fallback X: switch selected", steering.steeringModeSwitch.Selected, true)
-eq("fallback X: unsentChanges", steering.unsentChanges, true)
-eq("fallback X: user is the controlled character", steering.user, Character.Controlled)
+press("P")
+eq("fallback P: autopilot on", steering.AutoPilot, true)
+eq("fallback P: switch selected", steering.steeringModeSwitch.Selected, true)
+eq("fallback P: unsentChanges", steering.unsentChanges, true)
+eq("fallback P: user is the controlled character", steering.user, Character.Controlled)
 eq("fallback presses still click", #world.sounds, 5)
+eq("fallback logged once per switch", count_prints("could not call the switch handler"), 4)
+eq("fallback log names the switch", count_prints("(autopilot switch)"), 1)
+local starts_with_message = 0
+for _, line in ipairs(world.printed) do
+    if string.find(line, "[SonarHotkeys] could not call the switch handler", 1, true) == 1 then
+        starts_with_message = starts_with_message + 1
+    end
+end
+eq("fallback log line starts with the text TESTING.md checks for", starts_with_message, 4)
+
+-- Multiplayer, a sync member out of reach: the switch is not flipped locally, no click, logged once
+-- per switch and cause.
+load_mod({ multiplayer = true, unlock_fails = { ["Sonar.unsentChanges"] = true, ["Steering.user"] = true } })
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+sonar.SonarModeSwitch.OnClicked = nil
+sonar.directionalModeSwitch.OnClicked = nil
+steering.steeringModeSwitch.OnClicked = nil
+press("F")
+eq("no sync member: F not flipped", sonar.SonarModeSwitch.Selected, false)
+eq("no sync member: mode unchanged", sonar.CurrentMode, "Passive")
+eq("no sync member: no click", #world.sounds, 0)
+press("F")
+eq("no sync member: second press, F still not flipped", sonar.CurrentMode, "Passive")
+eq("no sync member: logged once", count_prints("the built-in switch copy cannot reach unsentChanges, so the switch was not changed. (sonar mode switch)"), 1)
+press("K")
+eq("no sync member: K not flipped", sonar.useDirectionalPing, false)
+eq("no sync member: K switch unchanged", sonar.directionalModeSwitch.Selected, false)
+eq("no sync member: logged per switch", count_prints("cannot reach unsentChanges"), 2)
+press("P")
+eq("no steering user: autopilot unchanged", steering.AutoPilot, false)
+eq("no steering user: switch unchanged", steering.steeringModeSwitch.Selected, false)
+eq("no steering user: logged", count_prints("the built-in switch copy cannot reach user, so the switch was not changed. (autopilot switch)"), 1)
+sonar.mineralScannerSwitch.OnClicked = nil
+press("O")
+eq("no sync member: O not flipped", sonar.UseMineralScanner, false)
+eq("no sync member: O switch unchanged", sonar.mineralScannerSwitch.Selected, false)
+eq("no sync member: O logged per switch", count_prints("cannot reach unsentChanges"), 3)
+eq("no sync member: still no click", #world.sounds, 0)
+
+-- The same in single player: the sync members are not needed, so the fallback works.
+load_mod({ unlock_fails = { ["Sonar.unsentChanges"] = true, ["Steering.user"] = true } })
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+sonar.SonarModeSwitch.OnClicked = nil
+press("F")
+eq("single player, no sync member: F flips", sonar.CurrentMode, "Active")
+eq("single player, no sync member: click", #world.sounds, 1)
+
+-- Multiplayer, the correctionTimer write fails after the check: the switch flips and syncs
+-- (unsentChanges set), and the failure is logged once.
+load_mod({ multiplayer = true })
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+sonar.SonarModeSwitch.OnClicked = nil
+world.write_fails["Sonar.correctionTimer"] = true
+press("F")
+eq("correctionTimer write fails: mode active", sonar.CurrentMode, "Active")
+eq("correctionTimer write fails: unsentChanges", sonar.unsentChanges, true)
+eq("correctionTimer write fails: timer unchanged", sonar.correctionTimer, 0)
+eq("correctionTimer write fails: click", #world.sounds, 1)
+press("F")
+eq("correctionTimer write fails: logged once", count_prints("could not set correctionTimer"), 1)
+
+-- The fallback itself raises: nothing changes, no click, logged once per switch.
+load_mod()
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+sonar.SonarModeSwitch.OnClicked = nil
+sonar.directionalModeSwitch.OnClicked = nil
+world.write_fails["Sonar.CurrentMode"] = true
+world.write_fails["Sonar.useDirectionalPing"] = true
+press("F")
+eq("fallback raises: switch unchanged", sonar.SonarModeSwitch.Selected, false)
+eq("fallback raises: mode unchanged", sonar.CurrentMode, "Passive")
+eq("fallback raises: no click", #world.sounds, 0)
+press("F")
+eq("fallback raises: logged once", count_prints("the built-in switch copy raised an error"), 1)
+press("K")
+eq("fallback raises: K switch unchanged", sonar.directionalModeSwitch.Selected, false)
+eq("fallback raises: logged per switch", count_prints("the built-in switch copy raised an error"), 2)
 
 -- Single player: the fallback toggles but does not set the sync flags (GameMain.Client is null).
 load_mod()
@@ -485,7 +803,7 @@ steering.steeringModeSwitch.OnClicked = nil
 press("F")
 eq("single player fallback: mode active", sonar.CurrentMode, "Active")
 eq("single player fallback: no unsentChanges", sonar.unsentChanges, false)
-press("X")
+press("P")
 eq("single player fallback: autopilot on", steering.AutoPilot, true)
 eq("single player fallback: no steering unsentChanges", steering.unsentChanges, false)
 
@@ -501,15 +819,22 @@ press("F")
 eq("userdata delegate: Invoke called once", invoked, 1)
 eq("userdata delegate: switch toggled once", sonar.SonarModeSwitch.Selected, true)
 
--- A handler that toggles and then errors: no second toggle from the fallback.
+-- A handler that toggles and then errors: no second toggle from the fallback; the press took effect.
+local sounds_before = #world.sounds
 sonar.directionalModeSwitch.OnClicked = function(button)
     button.Selected = not button.Selected
     error("boom")
 end
-press("G")
+press("K")
 eq("handler error after toggling: toggled once", sonar.directionalModeSwitch.Selected, true)
 eq("handler error after toggling: fallback not run", sonar.useDirectionalPing, false)
 eq("handler error logged", count_prints("the switch handler raised an error"), 1)
+eq("handler error after toggling: click", #world.sounds, sounds_before + 1)
+
+-- A handler that runs but changes nothing: no click.
+sonar.mineralScannerSwitch.OnClicked = function() return true end
+press("O")
+eq("handler without effect: no click", #world.sounds, sounds_before + 1)
 
 -- A private member that cannot be unlocked (e.g. renamed in another game version): only its key stops.
 local think_after_fail = load_mod({ unlock_fails = { ["Sonar.correctionTimer"] = true,
@@ -520,11 +845,36 @@ sonar = new_sonar()
 steering = new_steering()
 local switch = steering.steeringModeSwitch
 sit_at(new_item({ Sonar = sonar, Steering = steering }))
-ok, err = pcall(function() press("X") end)
-check("unlock failure: X does not error", ok, tostring(err))
-eq("unlock failure: X does nothing", switch.clicks, 0)
+ok, err = pcall(function() press("P") end)
+check("unlock failure: P does not error", ok, tostring(err))
+eq("unlock failure: P does nothing", switch.clicks, 0)
 press("F")
 eq("unlock failure: F still clicks once", sonar.SonarModeSwitch.clicks, 1)
+
+-- A method that cannot be unlocked, and rotate_ping's guards.
+load_mod({ unlock_fails = { ["Sonar.SetPingDirection"] = true } })
+eq("method unlock failure: logged", count_prints("could not unlock Barotrauma.Items.Components.Sonar.SetPingDirection"), 1)
+check("method unlock failure: not marked accessible", not world.accessible["Sonar.SetPingDirection()"])
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+world.down = { ["key:L"] = true }
+ok, err = pcall(think)
+check("SetPingDirection locked: L does not error", ok, tostring(err))
+eq("SetPingDirection locked: no rotation", #sonar.pings, 0)
+world.down = {}
+press("F")
+eq("SetPingDirection locked: F still works", sonar.SonarModeSwitch.clicks, 1)
+
+load_mod({ unlock_fails = { ["Sonar.pingDirection"] = true } })
+sonar = new_sonar()
+steering = new_steering()
+sit_at(new_item({ Sonar = sonar, Steering = steering }))
+world.down = { ["key:J"] = true }
+ok, err = pcall(think)
+check("pingDirection locked: J does not error", ok, tostring(err))
+eq("pingDirection locked: no rotation", #sonar.pings, 0)
+world.down = {}
 
 -- AC6: the original mod running at the same time ---------------------------------------------------------
 
@@ -534,7 +884,7 @@ sonar = new_sonar()
 steering = new_steering()
 sit_at(new_item({ Sonar = sonar, Steering = steering }))
 press("F")
-press("G")
+press("K")
 eq("original present at load: still one warning after presses",
     count_prints("Captain Navigation Terminal Hotkeys is also running"), 1)
 
@@ -549,7 +899,7 @@ eq("no press yet: no warning", count_prints("is also running"), 0)
 press("F")
 eq("original loaded later: warned at the first press", count_prints("is also running"), 1)
 press("F")
-press("X")
+press("P")
 eq("warned at most once", count_prints("is also running"), 1)
 
 load_mod()

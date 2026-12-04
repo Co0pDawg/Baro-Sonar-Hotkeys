@@ -29,10 +29,12 @@ function SonarHotkeys.ConfigPath()
     return Game.SaveFolder .. "/SonarHotkeys.json"
 end
 
--- Where the original mod keeps its config when it is installed from the Workshop.
+-- Where the original mod keeps its config when it is installed from the Workshop; nil and the
+-- cause when the Workshop folder is unknown.
 local function original_config_path()
     local ok, dir = pcall(function() return ContentPackage.WorkshopModsDir end)
-    if not ok or dir == nil then return nil end
+    if not ok then return nil, tostring(dir) end
+    if dir == nil then return nil, "it is nil" end
     dir = string.gsub(tostring(dir), "[/\\]+$", "")
     if not string.find(string.lower(dir), "[/\\]installed$") then
         dir = dir .. "/Installed"
@@ -40,14 +42,41 @@ local function original_config_path()
     return dir .. "/" .. ORIGINAL_WORKSHOP_ID .. "/config.json"
 end
 
+-- The parsed table, or nil and the cause (a read error or a parse error).
 local function read_json(path)
-    local ok, parsed = pcall(function() return json.parse(File.Read(path)) end)
-    if ok and type(parsed) == "table" then return parsed end
-    return nil
+    local read_ok, text = pcall(function() return File.Read(path) end)
+    if not read_ok then return nil, "read error: " .. tostring(text) end
+    local parse_ok, parsed = pcall(function() return json.parse(text) end)
+    if not parse_ok then return nil, "parse error: " .. tostring(parsed) end
+    if type(parsed) ~= "table" then return nil, "parse error: not a JSON object" end
+    return parsed
 end
 
+-- The value of `key` in `source`, or the default when it is missing or of another type than the
+-- default's (logged once, naming the key).
+local function checked_value(source, key, default, source_path)
+    local value = source[key]
+    if value == nil then return default end
+    if type(value) ~= type(default) then
+        SonarHotkeys.Log(key .. " in " .. source_path .. " is a " .. type(value) .. ", not a " .. type(default)
+            .. "; using the default (" .. tostring(default) .. ").")
+        return default
+    end
+    return value
+end
+
+-- Keeps the previous file as SonarHotkeys.json.bak, then writes the config. A failed backup is
+-- logged and does not stop the save. A current file that does not parse is not backed up, so it
+-- can never replace a good backup.
 function SonarHotkeys.SaveConfig()
-    File.Write(SonarHotkeys.ConfigPath(), json.serialize(SonarHotkeys.Config))
+    local path = SonarHotkeys.ConfigPath()
+    if File.Exists(path) and read_json(path) ~= nil then
+        local ok, err = pcall(function() File.Write(path .. ".bak", File.Read(path)) end)
+        if not ok then
+            SonarHotkeys.Log("could not back up " .. path .. ": " .. tostring(err))
+        end
+    end
+    File.Write(path, json.serialize(SonarHotkeys.Config))
 end
 
 function SonarHotkeys.LoadConfig()
@@ -55,16 +84,14 @@ function SonarHotkeys.LoadConfig()
     local path = SonarHotkeys.ConfigPath()
 
     if File.Exists(path) then
-        local loaded = read_json(path)
+        local loaded, cause = read_json(path)
         if loaded == nil then
-            SonarHotkeys.Log("could not read " .. path .. ", using the default keys for this session.")
+            SonarHotkeys.Log("could not read " .. path .. " (" .. cause .. "), using the default keys for this session.")
             SonarHotkeys.Config = defaults
             return
         end
-        for key, value in pairs(defaults) do
-            if loaded[key] == nil then
-                loaded[key] = value
-            end
+        for key, default in pairs(defaults) do
+            loaded[key] = checked_value(loaded, key, default, path)
         end
         SonarHotkeys.Config = loaded
         return
@@ -72,17 +99,23 @@ function SonarHotkeys.LoadConfig()
 
     -- First run: import the original mod's keys once, if its config exists.
     local config = defaults
-    local original_path = original_config_path()
-    if original_path ~= nil and File.Exists(original_path) then
-        local original = read_json(original_path)
-        if original ~= nil then
-            for key in pairs(defaults) do
-                if original[key] ~= nil then
-                    config[key] = original[key]
-                end
-            end
-            SonarHotkeys.Log("imported the keys from Captain Navigation Terminal Hotkeys.")
+    local original_path, dir_cause = original_config_path()
+    if original_path == nil then
+        SonarHotkeys.Log("ContentPackage.WorkshopModsDir is not available (" .. dir_cause
+            .. "), so the original mod's keys are not imported.")
+    elseif File.Exists(original_path) then
+        local original, cause = read_json(original_path)
+        if original == nil then
+            -- Nothing is written this session, so the import is tried again at the next load.
+            SonarHotkeys.Log("could not read " .. original_path .. " (" .. cause .. "), using the default keys "
+                .. "for this session; the import is tried again next time.")
+            SonarHotkeys.Config = config
+            return
         end
+        for key, default in pairs(defaults) do
+            config[key] = checked_value(original, key, default, original_path)
+        end
+        SonarHotkeys.Log("imported the keys from Captain Navigation Terminal Hotkeys.")
     end
     SonarHotkeys.Config = config
     -- A failed write must not stop the script: the keys stay in memory for this session.
@@ -153,14 +186,48 @@ local function read_member(object, member)
     return nil
 end
 
-local fallback_logged = false
-local error_logged = false
+local logged = {}
+
+-- Logs a message at most once per switch and cause. The switch name goes last, so each line still
+-- starts with the message (TESTING.md checks 1 and 14 look for that text).
+local function log_once(switch_name, cause, message)
+    local key = switch_name .. "/" .. cause
+    if logged[key] then return end
+    logged[key] = true
+    SonarHotkeys.Log(message .. " (" .. switch_name .. ")")
+end
+
+-- True when the member can be read, i.e. its unlock worked (the value itself may be nil).
+local function is_accessible(object, member)
+    return (pcall(function() return object[member] end))
+end
+
+-- The first member the fallback cannot reach, checked before it changes anything: `members` always,
+-- `sync_members` only in multiplayer (Game.Client), where the change must reach the server.
+local function missing_member(object, members, sync_members)
+    for _, member in ipairs(members) do
+        if not is_accessible(object, member) then return member end
+    end
+    if Game.Client ~= nil then
+        for _, member in ipairs(sync_members) do
+            if not is_accessible(object, member) then return member end
+        end
+    end
+    return nil
+end
+
+local SONAR_SYNC = { "unsentChanges", "correctionTimer", "CorrectionDelay" }
+local STEERING_SYNC = { "unsentChanges", "user" }
 
 -- The same sync lines as the sonar switch handlers (sonar_client.cs).
-local function mark_sonar_unsent(sonar)
+local function mark_sonar_unsent(sonar, switch_name)
     if Game.Client == nil then return end
     sonar.unsentChanges = true
-    pcall(function() sonar.correctionTimer = sonar.CorrectionDelay end)
+    local ok, err = pcall(function() sonar.correctionTimer = sonar.CorrectionDelay end)
+    if not ok then
+        log_once(switch_name, "correctionTimer", "could not set correctionTimer, so the server may briefly "
+            .. "reset the switch: " .. tostring(err))
+    end
 end
 
 -- Calls the button's own OnClicked delegate, as a mouse click does.
@@ -175,68 +242,92 @@ end
 
 -- Presses a switch through the game's handler, so the change syncs in multiplayer. If the delegate
 -- cannot be called from Lua, `fallback` reproduces the handler. The fallback runs only when the
--- handler did not run (Selected unchanged), so a press never toggles twice.
-local function press_switch(button, fallback)
+-- handler did not run (Selected unchanged), so a press never toggles twice. The fallback returns
+-- true when it made the change, or false and the member it could not reach (nothing changed).
+-- The click sound plays only when the press took effect.
+local function press_switch(button, switch_name, fallback)
     if button == nil or button.Enabled == false then return end
     local selected_before = button.Selected
     local ok, err = pcall(invoke_on_clicked, button)
+    local took_effect = button.Selected ~= selected_before
     if not ok then
-        if button.Selected == selected_before then
-            if not fallback_logged then
-                fallback_logged = true
-                SonarHotkeys.Log("could not call the switch handler, using the built-in copy: " .. tostring(err))
+        if took_effect then
+            log_once(switch_name, "handler", "the switch handler raised an error: " .. tostring(err))
+        else
+            log_once(switch_name, "no handler", "could not call the switch handler, using the built-in copy: "
+                .. tostring(err))
+            local fallback_ok, done, missing = pcall(fallback, button)
+            if not fallback_ok then
+                log_once(switch_name, "fallback", "the built-in switch copy raised an error: " .. tostring(done))
+            elseif not done then
+                log_once(switch_name, "missing " .. tostring(missing), "the built-in switch copy cannot reach "
+                    .. tostring(missing) .. ", so the switch was not changed.")
             end
-            local fallback_ok, fallback_err = pcall(fallback, button)
-            if not fallback_ok and not error_logged then
-                error_logged = true
-                SonarHotkeys.Log("the built-in switch copy raised an error: " .. tostring(fallback_err))
-            end
-        elseif not error_logged then
-            error_logged = true
-            SonarHotkeys.Log("the switch handler raised an error: " .. tostring(err))
+            took_effect = fallback_ok and done == true
         end
     end
-    pcall(function() SoundPlayer.PlayUISound(button.ClickSound) end)
+    if took_effect then
+        pcall(function() SoundPlayer.PlayUISound(button.ClickSound) end)
+    end
 end
 
+-- Each fallback checks its members first, then sets the game value before the switch, so a
+-- failure leaves both unchanged.
 local function toggle_sonar_mode(sonar)
-    press_switch(sonar.SonarModeSwitch, function(button)
-        button.Selected = not button.Selected
-        if button.Selected then
+    local name = "sonar mode switch"
+    press_switch(sonar.SonarModeSwitch, name, function(button)
+        local missing = missing_member(sonar, {}, SONAR_SYNC)
+        if missing ~= nil then return false, missing end
+        local selected = not button.Selected
+        if selected then
             sonar.CurrentMode = sonar.Mode.Active
         else
             sonar.CurrentMode = sonar.Mode.Passive
         end
-        mark_sonar_unsent(sonar)
+        button.Selected = selected
+        mark_sonar_unsent(sonar, name)
+        return true
     end)
 end
 
 local function toggle_directional_ping(sonar)
-    press_switch(read_member(sonar, "directionalModeSwitch"), function(button)
+    local name = "directional ping switch"
+    press_switch(read_member(sonar, "directionalModeSwitch"), name, function(button)
+        local missing = missing_member(sonar, { "useDirectionalPing" }, SONAR_SYNC)
+        if missing ~= nil then return false, missing end
         sonar.useDirectionalPing = not sonar.useDirectionalPing
         button.Selected = sonar.useDirectionalPing
-        mark_sonar_unsent(sonar)
+        mark_sonar_unsent(sonar, name)
+        return true
     end)
 end
 
 local function toggle_mineral_scanner(sonar)
     if not sonar.HasMineralScanner then return end
-    press_switch(read_member(sonar, "mineralScannerSwitch"), function(button)
+    local name = "mineral scanner switch"
+    press_switch(read_member(sonar, "mineralScannerSwitch"), name, function(button)
+        local missing = missing_member(sonar, {}, SONAR_SYNC)
+        if missing ~= nil then return false, missing end
         sonar.UseMineralScanner = not sonar.UseMineralScanner
         button.Selected = sonar.UseMineralScanner
-        mark_sonar_unsent(sonar)
+        mark_sonar_unsent(sonar, name)
+        return true
     end)
 end
 
 local function toggle_autopilot(steering)
     if steering == nil then return end
-    press_switch(read_member(steering, "steeringModeSwitch"), function(button)
-        button.Selected = not button.Selected
-        steering.AutoPilot = button.Selected
+    press_switch(read_member(steering, "steeringModeSwitch"), "autopilot switch", function(button)
+        local missing = missing_member(steering, {}, STEERING_SYNC)
+        if missing ~= nil then return false, missing end
+        local selected = not button.Selected
+        steering.AutoPilot = selected
+        button.Selected = selected
         if Game.Client ~= nil then
             steering.unsentChanges = true
             steering.user = Character.Controlled
         end
+        return true
     end)
 end
 
