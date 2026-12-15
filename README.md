@@ -1,5 +1,7 @@
 # Sonar Hotkeys
 
+**This is not my original work.** It is a fork of [Captain Navigation Terminal Hotkeys](https://steamcommunity.com/sharedfiles/filedetails/?id=2851646527) by **Davidj361** (Workshop id 2851646527, MIT licence); the changes are listed below.
+
 Adds keyboard shortcuts for the sonar and the autopilot switch in Barotrauma, so you can work the sonar without clicking its switches.
 
 <!-- screenshot: docs/images/sonar-hotkeys.png (in-game, added later) -->
